@@ -1,0 +1,4 @@
+[submodule "river"]
+	path = river
+	url = https://codeberg.org/river/river.git
+	shallow = true

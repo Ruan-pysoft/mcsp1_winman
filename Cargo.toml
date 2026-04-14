@@ -5,4 +5,7 @@ edition = "2024"
 license = "Unlicense"
 
 [dependencies]
+bitflags = "2.11"
+wayland-backend = "0.3"
 wayland-client = "0.31"
+wayland-scanner = "0.31"

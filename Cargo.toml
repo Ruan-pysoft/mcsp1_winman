@@ -1,0 +1,8 @@
+[package]
+name = "mcsp1_winman"
+version = "0.1.0"
+edition = "2024"
+license = "Unlicense"
+
+[dependencies]
+wayland-client = "0.31"

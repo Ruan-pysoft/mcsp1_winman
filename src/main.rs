@@ -1,10 +1,14 @@
-use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
+use std::collections::HashMap;
+
+use wayland_backend::client::ObjectId;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, protocol::wl_registry};
 
 use crate::river::{
     river_output_v1::{self, RiverOutputV1},
-    river_seat_v1::{self, RiverSeatV1},
+    river_seat_v1::{self, Modifiers, RiverSeatV1},
     river_window_manager_v1::{self, RiverWindowManagerV1},
     river_window_v1::{self, RiverWindowV1},
+    river_xkb_binding_v1::{self, RiverXkbBindingV1},
     river_xkb_bindings_v1::{self, RiverXkbBindingsV1},
 };
 
@@ -32,11 +36,83 @@ mod river {
     wayland_scanner::generate_client_code!("./river/protocol/river-xkb-bindings-v1.xml");
 }
 
+struct XkbBinding {
+    pub proxy: RiverXkbBindingV1,
+}
+
+struct Seat {
+    pub river_seat: RiverSeatV1,
+    pub removed: bool,
+    pub new: bool,
+
+    pub bindings: HashMap<ObjectId, XkbBinding>,
+    pub pending_action: bool,
+}
+
+impl Seat {
+    fn new(river_seat: RiverSeatV1) -> Self {
+        Seat {
+            river_seat,
+            removed: false,
+            new: true,
+
+            bindings: Default::default(),
+            pending_action: false,
+        }
+    }
+
+    fn maybe_destroy(&mut self) -> bool {
+        if !self.removed {
+            return false;
+        }
+
+        self.river_seat.destroy();
+        return true;
+    }
+}
+
 #[derive(Default)]
 struct WindowManager {
     windows: Vec<RiverWindowV1>,
     outputs: Vec<RiverOutputV1>,
-    seats: Vec<RiverSeatV1>,
+    seats: HashMap<ObjectId, Seat>,
+}
+
+impl WindowManager {
+    fn manage_seats(
+        &mut self,
+        river_xkb: &RiverXkbBindingsV1,
+        river_wm: &RiverWindowManagerV1,
+        qh: &QueueHandle<AppData>,
+    ) {
+        const ESC: u32 = 0xff1b;
+        let mod_key = Modifiers::Mod1;
+
+        for seat in self.seats.values_mut() {
+            if seat.new {
+                seat.new = false;
+                let proxy = river_xkb.get_xkb_binding(
+                    &seat.river_seat,
+                    ESC,
+                    mod_key,
+                    qh,
+                    seat.river_seat.id(),
+                );
+                proxy.enable();
+                let id = proxy.id();
+                let binding = XkbBinding { proxy };
+                seat.bindings.insert(id, binding);
+            }
+
+            if seat.pending_action {
+                river_wm.exit_session();
+            }
+        }
+    }
+
+    fn remove_seats(&mut self) {
+        self.seats.retain(|_, seat| seat.maybe_destroy());
+    }
 }
 
 #[derive(Default)]
@@ -110,7 +186,7 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
         event: river_window_manager_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<AppData>,
+        qh: &QueueHandle<AppData>,
     ) {
         use river_window_manager_v1::Event;
         match event {
@@ -121,6 +197,10 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
             Event::Finished => std::process::exit(0),
             Event::ManageStart => {
                 // TODO: window management
+                state.wm.remove_seats();
+                state
+                    .wm
+                    .manage_seats(state.river_xkb.as_ref().unwrap(), river_wm, qh);
 
                 river_wm.manage_finish();
             }
@@ -136,7 +216,7 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
                 state.wm.outputs.push(id);
             }
             Event::Seat { id } => {
-                state.wm.seats.push(id);
+                state.wm.seats.insert(id.id(), Seat::new(id));
             }
             Event::SessionLocked => {}
             Event::SessionUnlocked => {}
@@ -150,17 +230,7 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
     ]);
 }
 
-impl Dispatch<RiverXkbBindingsV1, ()> for AppData {
-    fn event(
-        _state: &mut Self,
-        _: &RiverXkbBindingsV1,
-        _: river_xkb_bindings_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<AppData>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(AppData: ignore RiverXkbBindingsV1);
 
 impl Dispatch<RiverWindowV1, ()> for AppData {
     fn event(
@@ -270,17 +340,19 @@ impl Dispatch<RiverOutputV1, ()> for AppData {
 
 impl Dispatch<RiverSeatV1, ()> for AppData {
     fn event(
-        _state: &mut Self,
-        _: &RiverSeatV1,
+        state: &mut Self,
+        proxy: &RiverSeatV1,
         event: river_seat_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<AppData>,
     ) {
+        let seat = state.wm.seats.get_mut(&proxy.id()).expect("Seat not found");
+
         use river_seat_v1::Event;
         match event {
             Event::Removed => {
-                todo!();
+                seat.removed = true;
             }
             Event::WlSeat { name: _ } => {
                 todo!();
@@ -306,6 +378,32 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
             Event::PointerPosition { x: _, y: _ } => {
                 todo!();
             }
+        }
+    }
+}
+
+impl Dispatch<RiverXkbBindingV1, ObjectId> for AppData {
+    fn event(
+        state: &mut Self,
+        proxy: &RiverXkbBindingV1,
+        event: river_xkb_binding_v1::Event,
+        data: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<AppData>,
+    ) {
+        let seat = state.wm.seats.get_mut(&data).expect("Seat not found");
+        let binding = seat
+            .bindings
+            .get(&proxy.id())
+            .expect("Xkb binding not found");
+
+        use river_xkb_binding_v1::Event;
+        match event {
+            Event::Pressed => {
+                seat.pending_action = true;
+            }
+            Event::Released => {}
+            Event::StopRepeat => {}
         }
     }
 }
